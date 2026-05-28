@@ -34,8 +34,18 @@ interface PlayerState {
   template: `
     <div class="max-w-7xl mx-auto px-4 py-4 min-h-[92vh] flex flex-col justify-between">
       
+      <!-- 0. LOADING STATE FOR ONLINE MODE -->
+      <div *ngIf="isOnlineMode && initializingOnline()" class="max-w-md mx-auto my-12 bg-slate-900 border border-slate-800 rounded-3xl p-8 shadow-xl text-center space-y-5 w-full">
+        <div class="relative w-14 h-14 mx-auto">
+          <div class="absolute inset-0 rounded-full border-4 border-slate-800 border-t-teal-500 animate-spin"></div>
+          <div class="absolute inset-2 bg-slate-950 rounded-full flex items-center justify-center text-lg">⚔️</div>
+        </div>
+        <h3 class="text-lg font-bold text-slate-200 font-display">Conectando al servidor...</h3>
+        <p class="text-xs text-slate-400 font-medium">Estableciendo conexión con Supabase para el modo multijugador.</p>
+      </div>
+
       <!-- 1. MATCHMAKING SCREEN (Only shown in online mode when not playing) -->
-      <div *ngIf="isOnlineMode && !isPlaying()" class="max-w-md mx-auto my-12 bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-6 w-full">
+      <div *ngIf="isOnlineMode && !isPlaying() && !initializingOnline()" class="max-w-md mx-auto my-12 bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-6 w-full">
         <h2 class="text-3xl font-bold font-display text-center text-transparent bg-clip-text bg-gradient-to-r from-teal-400 to-cyan-500">
           MULTIJUGADOR
         </h2>
@@ -388,6 +398,7 @@ export class GameComponent implements OnInit, OnDestroy {
   private router = inject(Router);
 
   isOnlineMode = false;
+  initializingOnline = signal(false);
   
   // Game state representation
   gameState: GameState = {
@@ -404,6 +415,7 @@ export class GameComponent implements OnInit, OnDestroy {
   currentRoomCode = signal('');
   roomId = '';
   myRole: 'p1' | 'p2' = 'p1';
+  processedDrawTurn = false;
   currentUserProfile = this.supabaseService.currentUserProfile;
   loadingOnline = signal(false);
   realtimeSubscription: any = null;
@@ -429,30 +441,41 @@ export class GameComponent implements OnInit, OnDestroy {
   animatingDestroyedRole: 'p1' | 'p2' | null = null;
   animatingDestroyedSlot: number | null = null;
 
-  constructor() {}
+  constructor() {
+    this.isOnlineMode = this.router.url.includes('online');
+  }
 
   async ngOnInit() {
-    await this.sqliteService.initialize();
-    this.isOnlineMode = this.router.url.includes('online');
+    try {
+      await this.sqliteService.initialize();
+    } catch (e) {
+      console.error('Error inicializando SQLite:', e);
+    }
 
-    const configured = await this.supabaseService.initialize();
     if (this.isOnlineMode) {
-      if (!configured) {
-        alert('Supabase no está configurado. Ve a Configuración para enlazar tu base de datos.');
-        this.router.navigate(['/settings']);
-        return;
-      }
-      
-      // Esperar a que la autenticación de Supabase se haya inicializado por completo
-      while (!this.supabaseService.authInitialized()) {
-        await new Promise(r => setTimeout(r, 100));
-      }
+      this.initializingOnline.set(true);
+      try {
+        const configured = await this.supabaseService.initialize();
+        if (!configured) {
+          console.warn('Supabase no está configurado para modo online.');
+          this.initializingOnline.set(false);
+          return;
+        }
 
-      const user = this.currentUserProfile();
-      if (!user) {
-        alert('Debes registrarte o iniciar sesión para poder jugar partidas en línea.');
-        this.router.navigate(['/auth']);
-        return;
+        // Esperar a que la autenticación se inicialice, con un timeout de 5 segundos
+        let waitMs = 0;
+        while (!this.supabaseService.authInitialized() && waitMs < 5000) {
+          await new Promise(r => setTimeout(r, 100));
+          waitMs += 100;
+        }
+
+        if (!this.supabaseService.authInitialized()) {
+          console.warn('Timeout esperando authInitialized. Continuando sin sesión activa.');
+        }
+      } catch (e) {
+        console.error('Error inicializando Supabase para modo online:', e);
+      } finally {
+        this.initializingOnline.set(false);
       }
     } else {
       // Local CPU game setup
@@ -773,7 +796,7 @@ export class GameComponent implements OnInit, OnDestroy {
   drawCard(playerKey: 'p1' | 'p2'): boolean {
     const state = this.gameState[playerKey];
     if (state.deck.length === 0) {
-      this.declareWinner(playerKey === 'p1' ? 'opponent' : 'player');
+      this.declareWinner(playerKey === this.myRole ? 'opponent' : 'player');
       return false;
     }
 
@@ -1101,8 +1124,7 @@ export class GameComponent implements OnInit, OnDestroy {
           // Shift turn to opponent
           this.gameState.turn = this.opponentState().id!;
           this.gameState.phase = 'draw';
-          // Draw a card for the opponent
-          this.drawCard(this.myRole === 'p1' ? 'p2' : 'p1');
+          // Card will be drawn reactively by the opponent on their client
           this.syncOnlineState();
         } else {
           this.startCpuTurn();
@@ -1113,7 +1135,7 @@ export class GameComponent implements OnInit, OnDestroy {
 
   surrender() {
     if (confirm('¿Estás seguro de que quieres rendirte? Cuenta como derrota.')) {
-      this.declareWinner(this.myRole === 'p1' ? 'opponent' : 'player');
+      this.declareWinner('opponent');
     }
   }
 
@@ -1141,8 +1163,9 @@ export class GameComponent implements OnInit, OnDestroy {
     this.showResultModal.set(true);
 
     if (this.isOnlineMode) {
-      const winnerId = isPlayerWin ? this.currentUserProfile().id : this.opponentState().id;
-      this.supabaseService.finishRoomMatch(this.roomId, winnerId);
+      const winnerId = isPlayerWin ? this.currentUserProfile()?.id : this.opponentState()?.id;
+      this.gameState.winner = winnerId;
+      this.supabaseService.finishRoomMatch(this.roomId, winnerId, this.gameState);
     } else {
       // Local match record
       try {
@@ -1259,10 +1282,13 @@ export class GameComponent implements OnInit, OnDestroy {
 
             this.isPlaying.set(true);
             this.logMessage.set('¡Oponente encontrado! La batalla comienza.');
-          } else if (newRoom.status === 'finished') {
+          } else if (newRoom.status === 'finished' || remoteState?.status === 'finished') {
             // Match finished
+            console.log('Online match finished detected. final game state:', remoteState);
             this.gameState = remoteState;
-            const isWinner = newRoom.winner_id === this.currentUserProfile().id;
+            const myId = this.currentUserProfile()?.id;
+            const isWinner = this.gameState?.winner === myId;
+            console.log('Calculated winner:', this.gameState?.winner, 'My ID:', myId, 'isWinner:', isWinner);
             this.winner.set(isWinner ? 'player' : 'opponent');
             this.showResultModal.set(true);
             this.cleanupRealtime();
@@ -1270,12 +1296,45 @@ export class GameComponent implements OnInit, OnDestroy {
             // Standard state synchronization during gameplay
             this.gameState = remoteState;
             if (this.isMyTurn()) {
-              this.logMessage.set('Es tu turno. Fase Principal.');
-              this.summonLimitLeft = 1;
-              this.usedSkillsThisTurn = [];
-              this.attackedCardsThisTurn = [];
+              if (this.gameState.phase === 'draw') {
+                if (!this.processedDrawTurn) {
+                  this.processedDrawTurn = true;
+                  this.logMessage.set('Tu Fase de Robo: has robado una carta.');
+                  this.drawCard(this.myRole);
+                  this.summonLimitLeft = 1;
+                  this.usedSkillsThisTurn = [];
+                  this.attackedCardsThisTurn = [];
+                  
+                  // Sync card draw immediately
+                  this.syncOnlineState();
+
+                  setTimeout(async () => {
+                    if (this.gameState.phase === 'draw' && this.isMyTurn()) {
+                      this.gameState.phase = 'main';
+                      this.logMessage.set('Tu Fase Principal: puedes invocar 1 monstruo o activar habilidades.');
+                      this.syncOnlineState();
+                    }
+                  }, 1200);
+                }
+              } else if (this.gameState.phase === 'main') {
+                this.logMessage.set('Tu Fase Principal: puedes invocar 1 monstruo o activar habilidades.');
+                this.summonLimitLeft = 1;
+                this.usedSkillsThisTurn = [];
+                this.attackedCardsThisTurn = [];
+              } else if (this.gameState.phase === 'attack') {
+                this.logMessage.set('Fase de Ataque: puedes elegir tus monstruos para declarar combates.');
+              }
             } else {
-              this.logMessage.set('Esperando el movimiento del oponente...');
+              this.processedDrawTurn = false;
+              if (this.gameState.phase === 'draw') {
+                this.logMessage.set('Fase de Robo del oponente...');
+              } else if (this.gameState.phase === 'main') {
+                this.logMessage.set('Fase Principal del oponente...');
+              } else if (this.gameState.phase === 'attack') {
+                this.logMessage.set('Fase de Ataque del oponente...');
+              } else {
+                this.logMessage.set('Esperando el movimiento del oponente...');
+              }
             }
           }
         }
